@@ -1,0 +1,6 @@
+vkfs
+*.o
+token*
+*.token
+.env
+mnt/
