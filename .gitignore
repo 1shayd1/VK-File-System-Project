@@ -1,6 +1,12 @@
+#build
 vkfs
 *.o
-token*
-*.token
+
+# mounting point
+/mnt/
+
+#IDE
+.idea
+
+#envs
 .env
-mnt/
