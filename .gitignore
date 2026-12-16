@@ -10,3 +10,6 @@ vkfs
 
 #envs
 .env
+
+#scripts
+/scripts/
