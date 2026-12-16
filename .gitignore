@@ -1,4 +1,6 @@
 #build
+test_vk
+test_vk_asan
 vkfs
 *.o
 
