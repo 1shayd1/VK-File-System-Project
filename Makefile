@@ -1,9 +1,10 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -Iinclude -g $(shell pkg-config --cflags libcjson fuse3 libcurl)
+CFLAGS = -Wall -Wextra -Isrc/include -g $(shell pkg-config --cflags libcjson fuse3 libcurl)
 LIBS = $(shell pkg-config --libs libcjson fuse3 libcurl)
+SRC = $(wildcard src/*.c)
 
-vkfs: src/main.c
-	$(CC) $(CFLAGS) -o vkfs src/main.c $(LIBS)
+vkfs: $(SRC)
+	$(CC) $(CFLAGS) -o vkfs $(SRC) $(LIBS)
 
 clean:
 	rm -f vkfs
