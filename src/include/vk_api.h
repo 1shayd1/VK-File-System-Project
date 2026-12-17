@@ -5,9 +5,9 @@
 
 int vk_init(const char *token_path);
 
-// Возвращает поле "response" или NULL при ошибке
-// Результат освобождает вызывающий через cJSON_Delete()
 cJSON *vk_call(const char *method_name, const char *params);
+
+char *vk_escape(const char *s);
 
 void vk_cleanup(void);
 

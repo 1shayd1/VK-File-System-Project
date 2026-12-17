@@ -113,6 +113,20 @@ cJSON *vk_call(const char *method_name, const char *params) {
     return resp;
 }
 
+char *vk_escape(const char *s)
+{
+    CURL *c = curl_easy_init();
+    if (c == NULL)
+        return NULL;
+
+    char *esc = curl_easy_escape(c, s, 0);
+    char *res = esc ? strdup(esc) : NULL;
+
+    curl_free(esc);
+    curl_easy_cleanup(c);
+    return res;
+}
+
 void vk_cleanup(void) {
     free(g_token);
     g_token = NULL;

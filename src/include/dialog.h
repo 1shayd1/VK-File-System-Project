@@ -19,5 +19,6 @@ int dialogs_count(void);
 const struct dialog *dialogs_get(int i);
 const struct dialog *dialogs_find(const char *name);
 const char *dialogs_history(const char *name, size_t *len);
+int dialogs_send(const char *name, const char *text);
 
 #endif //VK_FILE_SYSTEM_PROJECT_DIALOG_H

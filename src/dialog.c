@@ -108,6 +108,43 @@ const char *dialogs_history(const char *name, size_t *len) {
     return d->history;
 }
 
+int dialogs_send(const char *name, const char *text)
+{
+    struct dialog *d = NULL;
+    for (int i = 0; i < g_count; ++i)
+        if (strcmp(g_dialogs[i].name, name) == 0) {
+            d = &g_dialogs[i];
+            break;
+        }
+    if (d == NULL)
+        return -1;
+
+    char *esc = vk_escape(text);
+    if (esc == NULL)
+        return -1;
+
+    size_t plen = strlen(esc) + 64;
+    char *params = malloc(plen);
+    if (params == NULL) {
+        free(esc);
+        return -1;
+    }
+
+    snprintf(params, plen, "peer_id=%ld&random_id=%d&message=%s",
+             d->peer_id, rand(), esc);
+
+    cJSON *resp = vk_call("messages.send", params);
+    free(esc);
+    free(params);
+
+    if (resp == NULL)
+        return -1;
+    cJSON_Delete(resp);
+
+    d->history_time = 0;
+    return 0;
+}
+
 int dialogs_load(void) {
     cJSON *resp = vk_call("messages.getConversations", "extended=1&count=200");
     if (resp == NULL)
