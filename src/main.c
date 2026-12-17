@@ -1,5 +1,7 @@
 #define FUSE_USE_VERSION 31
 
+#include <fcntl.h>
+#include <stdint.h>
 #include <fuse.h>
 #include <string.h>
 #include <errno.h>
@@ -8,6 +10,13 @@
 #include <stdlib.h>
 #include "vk_api.h"
 #include "dialog.h"
+
+struct outbox {
+    char   name[DIALOG_NAME_LEN];
+    char  *data;
+    size_t len;
+    int    sent;
+};
 
 static int parse_path(const char *path, char *name, size_t name_len, const char **file) {
     if (strncmp(path, "/messages/", 10) != 0)
@@ -58,6 +67,13 @@ static int vkfs_getattr(const char *path, struct stat *st, struct fuse_file_info
             st->st_size  = len;
             return 0;
         }
+
+        if (strcmp(file, "new.txt") == 0) {
+            st->st_mode  = S_IFREG | 0644;
+            st->st_nlink = 1;
+            st->st_size  = 0;
+            return 0;
+        }
     }
     return -ENOENT;
 }
@@ -88,6 +104,7 @@ static int vkfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     if (parse_path(path, name, sizeof name, &file) && file == NULL
         && dialogs_find(name) != NULL) {
         filler(buf, "history.txt" , NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+        filler(buf, "new.txt",     NULL, 0, FUSE_FILL_DIR_DEFAULTS);
         return 0;
         }
     return -ENOENT;
@@ -99,8 +116,15 @@ static int vkfs_read(const char *path, char *buf, size_t size, off_t offset,
     char name[DIALOG_NAME_LEN];
     const char *file;
     if (!parse_path(path, name, sizeof name, &file)
-        || file == NULL || strcmp(file, "history.txt") != 0)
+        || file == NULL)
         return -ENOENT;
+
+    if (strcmp(file, "new.txt") == 0)
+        return 0;
+
+    if (strcmp(file, "history.txt") != 0) {
+        return -ENOENT;
+    }
 
     size_t len;
     const char *text = dialogs_history(name, &len);
@@ -117,10 +141,94 @@ static int vkfs_read(const char *path, char *buf, size_t size, off_t offset,
     return size;
 }
 
+static int vkfs_open(const char *path, struct fuse_file_info *fi)
+{
+    char name[DIALOG_NAME_LEN];
+    const char *file;
+    if (!parse_path(path, name, sizeof name, &file) || file == NULL
+        || dialogs_find(name) == NULL)
+        return -ENOENT;
+
+    if (strcmp(file, "history.txt") == 0)
+        return (fi->flags & O_ACCMODE) == O_RDONLY ? 0 : -EACCES;
+
+    if (strcmp(file, "new.txt") == 0) {
+        if ((fi->flags & O_ACCMODE) == O_RDONLY)
+            return 0;
+        struct outbox *ob = calloc(1, sizeof *ob);
+        if (ob == NULL)
+            return -ENOMEM;
+        snprintf(ob->name, sizeof ob->name, "%s", name);
+        fi->fh = (uintptr_t) ob;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int vkfs_truncate(const char *path, off_t size, struct fuse_file_info *fi)
+{
+    (void) path; (void) size; (void) fi;
+    return 0;
+}
+
+static int vkfs_write(const char *path, const char *buf, size_t size,
+                      off_t offset, struct fuse_file_info *fi)
+{
+    (void) path;
+    struct outbox *ob = (struct outbox *) fi->fh;
+    if (ob == NULL)
+        return -EACCES;
+
+    size_t end = offset + size;
+    if (end > ob->len) {
+        char *grown = realloc(ob->data, end + 1);
+        if (grown == NULL)
+            return -ENOMEM;
+        ob->data = grown;
+        ob->len  = end;
+        ob->data[end] = '\0';
+    }
+    memcpy(ob->data + offset, buf, size);
+    return size;
+}
+
+static int vkfs_flush(const char *path, struct fuse_file_info *fi)
+{
+    (void) path;
+    struct outbox *ob = (struct outbox *) fi->fh;
+    if (ob == NULL || ob->sent || ob->len == 0)
+        return 0;
+
+    while (ob->len > 0 && ob->data[ob->len - 1] == '\n')
+        ob->data[--ob->len] = '\0';
+
+    ob->sent = 1;
+    if (ob->len == 0)
+        return 0;
+    return dialogs_send(ob->name, ob->data) == 0 ? 0 : -EIO;
+}
+
+static int vkfs_release(const char *path, struct fuse_file_info *fi)
+{
+    (void) path;
+    struct outbox *ob = (struct outbox *) fi->fh;
+    if (ob != NULL) {
+        free(ob->data);
+        free(ob);
+        fi->fh = 0;
+    }
+    return 0;
+}
+
 static const struct fuse_operations vkfs_ops = {
     .getattr = vkfs_getattr,
     .readdir = vkfs_readdir,
     .read = vkfs_read,
+    .open     = vkfs_open,
+    .truncate = vkfs_truncate,
+    .write    = vkfs_write,
+    .flush    = vkfs_flush,
+    .release  = vkfs_release,
 };
 
 int main(int argc, char *argv[])
