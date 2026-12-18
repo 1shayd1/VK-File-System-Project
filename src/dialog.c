@@ -71,8 +71,35 @@ static char *fetch_history(long peer_id, size_t *out_len) {
             strftime(when, sizeof when, "%d.%m %H:%M", localtime(&t));
         }
 
-        fprintf(out, "[%s] %s: %s\n", when, who,
+        fprintf(out, "[%s] %s: %s", when, who,
                 cJSON_IsString(body) ? body->valuestring : "");
+
+        cJSON *att;
+        cJSON_ArrayForEach(att, cJSON_GetObjectItem(m, "attachments")) {
+            cJSON *atype = cJSON_GetObjectItem(att, "type");
+            if (!cJSON_IsString(atype))
+                continue;
+
+            if (strcmp(atype->valuestring, "photo") == 0) {
+                cJSON *sizes = cJSON_GetObjectItem(
+                                   cJSON_GetObjectItem(att, "photo"), "sizes");
+                const char *best_url = NULL;
+                double best_w = -1;
+                cJSON *s;
+                cJSON_ArrayForEach(s, sizes) {
+                    cJSON *w = cJSON_GetObjectItem(s, "width");
+                    cJSON *u = cJSON_GetObjectItem(s, "url");
+                    if (cJSON_IsNumber(w) && cJSON_IsString(u) && w->valuedouble > best_w) {
+                        best_w   = w->valuedouble;
+                        best_url = u->valuestring;
+                    }
+                }
+                fprintf(out, " [фото] %s", best_url ? best_url : "?");
+            } else {
+                fprintf(out, " [%s]", atype->valuestring);
+            }
+        }
+        fprintf(out, "\n");
     }
 
     fclose(out);
