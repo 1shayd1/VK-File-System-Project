@@ -16,6 +16,20 @@ static void sanitize(char *s) {
             *s = '_';
 }
 
+static struct dialog *find_dialog(const char *name) {
+    for (int i = 0; i < g_count; ++i)
+        if (strcmp(g_dialogs[i].name, name) == 0)
+            return &g_dialogs[i];
+    return NULL;
+}
+
+static void free_photos(struct photo *p, int n) {
+    for (int i = 0; i < n; ++i) {
+        free(p[i].url);
+    }
+    free(p);
+}
+
 static void user_name(cJSON *profiles, long id, char *out, size_t out_len) {
     cJSON *p;
     cJSON_ArrayForEach(p, profiles) {
@@ -32,7 +46,10 @@ static void user_name(cJSON *profiles, long id, char *out, size_t out_len) {
     snprintf(out, out_len, "id%ld", id);
 }
 
-static char *fetch_history(long peer_id, size_t *out_len) {
+static char *fetch_history(long peer_id, size_t *out_len,
+                           struct photo **out_photos, int *out_n) {
+    struct photo *photos = NULL;
+    int nph = 0;
     char params[64];
     snprintf(params, sizeof params, "peer_id=%ld&count=200&extended=1", peer_id);
 
@@ -95,6 +112,22 @@ static char *fetch_history(long peer_id, size_t *out_len) {
                     }
                 }
                 fprintf(out, " [фото] %s", best_url ? best_url : "?");
+
+                if (best_url != NULL) {
+                    struct photo *grown = realloc(photos, (nph + 1) * sizeof *photos);
+                    if (grown != NULL) {
+                        photos = grown;
+                        photos[nph].url = strdup(best_url);
+                        char stamp[32] = "nodate";
+                        if (cJSON_IsNumber(date)) {
+                            time_t t = (time_t) date->valuedouble;
+                            strftime(stamp, sizeof stamp, "%d.%m_%H-%M", localtime(&t));
+                        }
+                        snprintf(photos[nph].name, sizeof photos[nph].name,
+                                 "%03d_%s.jpg", nph + 1, stamp);
+                        nph++;
+                    }
+                }
             } else {
                 fprintf(out, " [%s]", atype->valuestring);
             }
@@ -105,29 +138,30 @@ static char *fetch_history(long peer_id, size_t *out_len) {
     fclose(out);
     cJSON_Delete(resp);
     *out_len = len;
+    *out_photos = photos;
+    *out_n = nph;
     return text;
 }
 
 const char *dialogs_history(const char *name, size_t *len) {
-    struct dialog *d = NULL;
-    for (int i = 0; i < g_count; ++i)
-        if (strcmp(g_dialogs[i].name, name) == 0) {
-            d = &g_dialogs[i];
-            break;
-        }
-
+    struct dialog *d = find_dialog(name);
     if (d == NULL)
         return NULL;
 
     time_t now = time(NULL);
     if (d->history == NULL || now - d->history_time > HISTORY_TTL) {
         size_t new_len;
-        char *fresh = fetch_history(d->peer_id, &new_len);
+        struct photo *new_photos = NULL;
+        int new_n = 0;
+        char *fresh = fetch_history(d->peer_id, &new_len, &new_photos, &new_n);
         if (fresh != NULL) {
             free(d->history);
-            d->history = fresh;
-            d->history_len = new_len;
+            free_photos(d->photos, d->num_photos);
+            d->history      = fresh;
+            d->history_len  = new_len;
             d->history_time = now;
+            d->photos       = new_photos;
+            d->num_photos      = new_n;
         }
     }
 
@@ -135,14 +169,8 @@ const char *dialogs_history(const char *name, size_t *len) {
     return d->history;
 }
 
-int dialogs_send(const char *name, const char *text)
-{
-    struct dialog *d = NULL;
-    for (int i = 0; i < g_count; ++i)
-        if (strcmp(g_dialogs[i].name, name) == 0) {
-            d = &g_dialogs[i];
-            break;
-        }
+int dialogs_send(const char *name, const char *text) {
+    struct dialog *d = find_dialog(name);
     if (d == NULL)
         return -1;
 
@@ -167,6 +195,90 @@ int dialogs_send(const char *name, const char *text)
     if (resp == NULL)
         return -1;
     cJSON_Delete(resp);
+
+    d->history_time = 0;
+    return 0;
+}
+
+int dialogs_send_photo(const char *name, const char *filename, const char *data, size_t len) {
+    struct dialog *d = find_dialog(name);
+    if (d == NULL)
+        return -1;
+
+    char params[64];
+    snprintf(params, sizeof params, "peer_id=%ld", d->peer_id);
+    cJSON *srv = vk_call("photos.getMessagesUploadServer", params);
+    if (srv == NULL)
+        return -1;
+    cJSON *url = cJSON_GetObjectItem(srv, "upload_url");
+    if (!cJSON_IsString(url)) {
+        cJSON_Delete(srv);
+        return -1;
+    }
+
+    cJSON *up = vk_upload(url->valuestring, "photo", filename, data, len);
+    cJSON_Delete(srv);
+    if (up == NULL)
+        return -1;
+
+    cJSON *server = cJSON_GetObjectItem(up, "server");
+    cJSON *photo  = cJSON_GetObjectItem(up, "photo");
+    cJSON *hash   = cJSON_GetObjectItem(up, "hash");
+    if (!cJSON_IsNumber(server) || !cJSON_IsString(photo) || !cJSON_IsString(hash)) {
+        fprintf(stderr, "dialogs_send_photo: странный ответ сервера загрузки\n");
+        cJSON_Delete(up);
+        return -1;
+    }
+    long  srv_id    = (long) server->valuedouble;
+    char *esc_photo = vk_escape(photo->valuestring);
+    char *esc_hash  = vk_escape(hash->valuestring);
+    cJSON_Delete(up);
+    if (esc_photo == NULL || esc_hash == NULL) {
+        free(esc_photo);
+        free(esc_hash);
+        return -1;
+    }
+
+    size_t plen = strlen(esc_photo) + strlen(esc_hash) + 64;
+    char *p2 = malloc(plen);
+    if (p2 == NULL) {
+        free(esc_photo);
+        free(esc_hash);
+        return -1;
+    }
+    snprintf(p2, plen, "server=%ld&photo=%s&hash=%s", srv_id, esc_photo, esc_hash);
+    free(esc_photo);
+    free(esc_hash);
+
+    cJSON *saved = vk_call("photos.saveMessagesPhoto", p2);
+    free(p2);
+    if (saved == NULL)
+        return -1;
+
+    cJSON *first = cJSON_GetArrayItem(saved, 0);
+    cJSON *owner = cJSON_GetObjectItem(first, "owner_id");
+    cJSON *id    = cJSON_GetObjectItem(first, "id");
+    cJSON *key   = cJSON_GetObjectItem(first, "access_key");
+    if (!cJSON_IsNumber(owner) || !cJSON_IsNumber(id)) {
+        cJSON_Delete(saved);
+        return -1;
+    }
+    char att[160];
+    if (cJSON_IsString(key))
+        snprintf(att, sizeof att, "photo%ld_%ld_%s",
+                 (long) owner->valuedouble, (long) id->valuedouble, key->valuestring);
+    else
+        snprintf(att, sizeof att, "photo%ld_%ld",
+                 (long) owner->valuedouble, (long) id->valuedouble);
+    cJSON_Delete(saved);
+
+    char p3[256];
+    snprintf(p3, sizeof p3, "peer_id=%ld&random_id=%d&attachment=%s",
+             d->peer_id, rand(), att);
+    cJSON *sent = vk_call("messages.send", p3);
+    if (sent == NULL)
+        return -1;
+    cJSON_Delete(sent);
 
     d->history_time = 0;
     return 0;
@@ -225,5 +337,33 @@ const struct dialog *dialogs_find(const char *name) {
     for (int i = 0; i < g_count; ++i)
         if (strcmp(name, dialogs_get(i)->name) == 0)
             return &g_dialogs[i];
+    return NULL;
+}
+
+int dialogs_photo_count(const char *name) {
+    size_t len;
+    if (dialogs_history(name, &len) == NULL)
+        return 0;
+    struct dialog *d = find_dialog(name);
+    return d ? d->num_photos : 0;
+}
+
+const char *dialogs_photo_name(const char *name, int i) {
+    struct dialog *d = find_dialog(name);
+    if (d == NULL || i < 0 || i >= d->num_photos)
+        return NULL;
+    return d->photos[i].name;
+}
+
+const char *dialogs_photo_url(const char *name, const char *file) {
+    size_t len;
+    if (dialogs_history(name, &len) == NULL)
+        return NULL;
+    struct dialog *d = find_dialog(name);
+    if (d == NULL)
+        return NULL;
+    for (int i = 0; i < d->num_photos; ++i)
+        if (strcmp(d->photos[i].name, file) == 0)
+            return d->photos[i].url;
     return NULL;
 }
