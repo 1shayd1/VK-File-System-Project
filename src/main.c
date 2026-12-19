@@ -1,4 +1,5 @@
 #define FUSE_USE_VERSION 31
+#define MAX_PENDING 32
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -18,7 +19,43 @@ struct outbox {
     size_t len;
     int    sent;
     int    to_wall;
+    int is_download;
+    int    is_photo;
+    char   filename[128];
+    char   path[512];
 };
+
+static struct outbox *g_pending[MAX_PENDING];
+
+static int pending_add(struct outbox *ob) {
+    for (int i = 0; i < MAX_PENDING; i++)
+        if (g_pending[i] == NULL) {
+            g_pending[i] = ob;
+            return 0;
+        }
+    return -1;
+}
+
+static void pending_remove(struct outbox *ob) {
+    for (int i = 0; i < MAX_PENDING; i++)
+        if (g_pending[i] == ob)
+            g_pending[i] = NULL;
+}
+
+static struct outbox *pending_find(const char *path) {
+    for (int i = 0; i < MAX_PENDING; i++)
+        if (g_pending[i] != NULL && strcmp(g_pending[i]->path, path) == 0)
+            return g_pending[i];
+    return NULL;
+}
+
+static int is_image(const char *file) {
+    const char *dot = strrchr(file, '.');
+    if (dot == NULL)
+        return 0;
+    return strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0
+        || strcasecmp(dot, ".png") == 0 || strcasecmp(dot, ".gif") == 0;
+}
 
 static int parse_path(const char *path, char *name, size_t name_len, const char **file) {
     if (strncmp(path, "/messages/", 10) != 0)
@@ -42,6 +79,14 @@ static int vkfs_getattr(const char *path, struct stat *st, struct fuse_file_info
 
     (void) fi;
     memset(st, 0, sizeof(*st));
+
+    struct outbox *pend = pending_find(path);
+    if (pend != NULL) {
+        st->st_mode  = S_IFREG | 0644;
+        st->st_nlink = 1;
+        st->st_size  = pend->len;
+        return 0;
+    }
 
     if (strcmp(path, "/") == 0 || strcmp(path, "/messages") == 0
         || strcmp(path, "/wall") == 0) {
@@ -85,6 +130,21 @@ static int vkfs_getattr(const char *path, struct stat *st, struct fuse_file_info
             st->st_size  = 0;
             return 0;
         }
+
+        if (strcmp(file, "photos") == 0) {
+            st->st_mode  = S_IFDIR | 0755;
+            st->st_nlink = 2;
+            return 0;
+        }
+        if (strncmp(file, "photos/", 7) == 0) {
+            const char *photo = file + 7;
+            if (dialogs_photo_url(name, photo) == NULL)
+                return -ENOENT;
+            st->st_mode  = S_IFREG | 0444;
+            st->st_nlink = 1;
+            st->st_size  = 0;
+            return 0;
+        }
     }
     return -ENOENT;
 }
@@ -122,14 +182,33 @@ static int vkfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
         && dialogs_find(name) != NULL) {
         filler(buf, "history.txt" , NULL, 0, FUSE_FILL_DIR_DEFAULTS);
         filler(buf, "new.txt",     NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+        filler(buf, "photos", NULL, 0, FUSE_FILL_DIR_DEFAULTS);
         return 0;
         }
+
+    if (parse_path(path, name, sizeof name, &file) && file != NULL
+        && strcmp(file, "photos") == 0) {
+        int n = dialogs_photo_count(name);
+        for (int i = 0; i < n; i++)
+            filler(buf, dialogs_photo_name(name, i), NULL, 0, FUSE_FILL_DIR_DEFAULTS);
+        return 0;
+        }
+
     return -ENOENT;
 }
 
 static int vkfs_read(const char *path, char *buf, size_t size, off_t offset,
                      struct fuse_file_info *fi) {
-    (void) fi;
+
+    struct outbox *dl = (struct outbox *)fi->fh;
+    if (dl != NULL && dl->is_download) {
+        if ((size_t)offset >= dl->len)
+            return 0;
+        if ((size_t)offset + size > dl->len)
+            size = dl->len - offset;
+        memcpy(buf, dl->data + offset, size);
+        return size;
+    }
 
     if (strcmp(path, "/wall/new.txt") == 0)
         return 0;
@@ -181,6 +260,28 @@ static int vkfs_open(const char *path, struct fuse_file_info *fi) {
         || dialogs_find(name) == NULL)
         return -ENOENT;
 
+    if (strncmp(file, "photos/", 7) == 0) {
+        if ((fi->flags & O_ACCMODE) != O_RDONLY)
+            return -EACCES;
+
+        const char *url = dialogs_photo_url(name, file + 7);
+        if (url == NULL)
+            return -ENOENT;
+
+        struct outbox *ob = calloc(1, sizeof *ob);
+        if (ob == NULL)
+            return -ENOMEM;
+        ob->data = vk_download(url, &ob->len);
+        if (ob->data == NULL) {
+            free(ob);
+            return -EIO;
+        }
+        ob->is_download = 1;
+        fi->fh = (uintptr_t) ob;
+        fi->direct_io = 1;
+        return 0;
+    }
+
     if (strcmp(file, "history.txt") == 0)
         return (fi->flags & O_ACCMODE) == O_RDONLY ? 0 : -EACCES;
 
@@ -222,12 +323,16 @@ static int vkfs_write(const char *path, const char *buf, size_t size,
     return size;
 }
 
-static int vkfs_flush(const char *path, struct fuse_file_info *fi)
-{
+static int vkfs_flush(const char *path, struct fuse_file_info *fi) {
     (void) path;
     struct outbox *ob = (struct outbox *) fi->fh;
-    if (ob == NULL || ob->sent || ob->len == 0)
+    if (ob == NULL || ob->is_download || ob->sent || ob->len == 0)
         return 0;
+
+    if (ob->is_photo) {
+        ob->sent = 1;
+        return dialogs_send_photo(ob->name, ob->filename, ob->data, ob->len) == 0 ? 0 : -EIO;
+    }
 
     while (ob->len > 0 && ob->data[ob->len - 1] == '\n')
         ob->data[--ob->len] = '\0';
@@ -240,15 +345,41 @@ static int vkfs_flush(const char *path, struct fuse_file_info *fi)
     return rc == 0 ? 0 : -EIO;
 }
 
-static int vkfs_release(const char *path, struct fuse_file_info *fi)
-{
+static int vkfs_release(const char *path, struct fuse_file_info *fi) {
     (void) path;
     struct outbox *ob = (struct outbox *) fi->fh;
     if (ob != NULL) {
+        pending_remove(ob);
         free(ob->data);
         free(ob);
         fi->fh = 0;
     }
+    return 0;
+}
+
+static int vkfs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
+    (void) mode;
+    char name[DIALOG_NAME_LEN];
+    const char *file;
+    if (!parse_path(path, name, sizeof name, &file) || file == NULL
+        || strchr(file, '/') != NULL || dialogs_find(name) == NULL)
+        return -EACCES;
+    if (!is_image(file))
+        return -EACCES;
+
+    struct outbox *ob = calloc(1, sizeof *ob);
+    if (ob == NULL)
+        return -ENOMEM;
+    snprintf(ob->name,     sizeof ob->name,     "%s", name);
+    snprintf(ob->filename, sizeof ob->filename, "%s", file);
+    snprintf(ob->path,     sizeof ob->path,     "%s", path);
+    ob->is_photo = 1;
+
+    if (pending_add(ob) != 0) {
+        free(ob);
+        return -EMFILE;
+    }
+    fi->fh = (uintptr_t) ob;
     return 0;
 }
 
@@ -261,6 +392,7 @@ static const struct fuse_operations vkfs_ops = {
     .write    = vkfs_write,
     .flush    = vkfs_flush,
     .release  = vkfs_release,
+    .create   = vkfs_create,
 };
 
 int main(int argc, char *argv[]) {
