@@ -42,7 +42,7 @@ int vk_init(const char *token_path) {
     }
     fclose(f);
 
-    line[strcspn(line, "\n")] = '\0';      // заменяем '\n' на '\0' в конце строки
+    line[strcspn(line, "\n")] = '\0';
 
     g_token = strdup(line);
     if (g_token == NULL)
@@ -79,7 +79,7 @@ cJSON *vk_call(const char *method_name, const char *params) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
 
     CURLcode rc = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
@@ -113,8 +113,7 @@ cJSON *vk_call(const char *method_name, const char *params) {
     return resp;
 }
 
-char *vk_escape(const char *s)
-{
+char *vk_escape(const char *s) {
     CURL *c = curl_easy_init();
     if (c == NULL)
         return NULL;
@@ -125,6 +124,66 @@ char *vk_escape(const char *s)
     curl_free(esc);
     curl_easy_cleanup(c);
     return res;
+}
+
+char *vk_download(const char *url, size_t *len) {
+    CURL *curl = curl_easy_init();
+    if (curl == NULL)
+        return NULL;
+
+    struct buffer buf = { NULL, 0 };
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "vk_download: %s\n", curl_easy_strerror(rc));
+        free(buf.data);
+        return NULL;
+    }
+
+    *len = buf.len;
+    return buf.data;
+}
+
+
+cJSON *vk_upload(const char *url, const char *field, const char *filename,
+                 const char *data, size_t len) {
+    CURL *curl = curl_easy_init();
+    if (curl == NULL)
+        return NULL;
+
+    curl_mime *mime = curl_mime_init(curl);
+    curl_mimepart *part = curl_mime_addpart(mime);
+    curl_mime_name(part, field);
+    curl_mime_filename(part, filename);
+    curl_mime_data(part, data, len);
+
+    struct buffer buf = { NULL, 0 };
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+    curl_mime_free(mime);
+
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "vk_upload: %s\n", curl_easy_strerror(rc));
+        free(buf.data);
+        return NULL;
+    }
+
+    cJSON *root = cJSON_Parse(buf.data);
+    free(buf.data);
+    return root;
 }
 
 void vk_cleanup(void) {
